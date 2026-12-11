@@ -1,0 +1,125 @@
+name: Extract iOS system icons
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Commit extracted assets to the repository
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: ios-icon-extraction
+  cancel-in-progress: false
+jobs:
+  extract:
+    runs-on: macos-15
+    timeout-minutes: 360
+    env:
+      DEVICE: iPhone18,3
+      BUILD: 24B119
+      VERSION: '27.2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install extraction tools
+        run: |
+          brew install blacktop/tap/ipsw
+          ipsw version
+          ipsw extract --help
+          ipsw car --help
+      - name: Resolve and validate firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --retry 5 --retry-all-errors -L "https://api.ipsw.me/v4/device/$DEVICE?type=ipsw" -o "$RUNNER_TEMP/firmware.json"
+          jq -e --arg build "$BUILD" --arg version "$VERSION" '[.firmwares[] | select(.buildid == $build and .version == $version)] | if length == 1 then .[0] else error("Firmware not uniquely identified") end' "$RUNNER_TEMP/firmware.json" > "$RUNNER_TEMP/selected.json"
+          url=$(jq -er '.url' "$RUNNER_TEMP/selected.json")
+          python3 -c 'import sys,urllib.parse; u=urllib.parse.urlparse(sys.argv[1]); assert u.scheme=="https" and u.hostname and (u.hostname.endswith(".apple.com") or u.hostname.endswith(".cdn-apple.com"))' "$url"
+          echo "FIRMWARE_URL=$url" >> "$GITHUB_ENV"
+      - name: Extract application icon resources from firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/extracted"
+          pattern='(?i)\.app/.*(\.car|Info\.plist|[^/]*icon[^/]*\.(png|svg|pdf|heic|webp|json|plist)|\.icon/.*)$'
+          for image in fs sys app; do
+            mkdir -p "$RUNNER_TEMP/extracted/$image"
+            ipsw extract --remote --files --ranged --ranged-dmg "$image" --device "$DEVICE" --pattern "$pattern" --output "$RUNNER_TEMP/extracted/$image" "$FIRMWARE_URL"
+          done
+      - name: Export and index icon renditions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, plistlib, subprocess, shutil, json, hashlib
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'extracted'
+          out = pathlib.Path('assets/ios-27.2/24B119-system-icons')
+          out.mkdir(parents=True, exist_ok=True)
+          inventory = []
+          for app in sorted(root.rglob('*.app')):
+              if not app.is_dir(): continue
+              rel = app.relative_to(root)
+              info = app / 'Info.plist'
+              try:
+                  meta = plistlib.loads(info.read_bytes())
+              except Exception:
+                  meta = {}
+              bundle = meta.get('CFBundleIdentifier', app.stem)
+              dest = out / rel
+              dest.mkdir(parents=True, exist_ok=True)
+              if info.is_file(): shutil.copy2(info, dest / 'Info.plist')
+              row = {'bundle_id': bundle, 'source': str(rel), 'catalogs': [], 'loose_files': 0}
+              for f in sorted(app.rglob('*')):
+                  if not f.is_file(): continue
+                  if next((p for p in f.parents if p.suffix == '.app'), None) != app: continue
+                  relative = f.relative_to(app)
+                  if f.suffix.lower() == '.car':
+                      target = dest / relative.parent / (f.name + '.export')
+                      target.mkdir(parents=True, exist_ok=True)
+                      with (target / 'metadata.json').open('w') as log:
+                          subprocess.run(['ipsw','car',str(f),'--metadata-only','--json'],stdout=log,check=True)
+                      # Preserve every icon-named rendition, including unsupported encoded records.
+                      names = ['--name','*Icon*','--name','*icon*','--name','*ICON*']
+                      raw = subprocess.run(['ipsw','car',str(f),*names,'--raw','--output',str(target/'raw')])
+                      decoded = subprocess.run(['ipsw','car',str(f),*names,'--render','--output',str(target/'rendered'),'--manifest',str(target/'exports.json')])
+                      row['catalogs'].append({'path':str(relative),'raw_status':raw.returncode,'render_status':decoded.returncode})
+                  elif f.name != 'Info.plist':
+                      target = dest / relative
+                      target.parent.mkdir(parents=True,exist_ok=True)
+                      shutil.copy2(f,target)
+                      row['loose_files'] += 1
+              inventory.append(row)
+          if not inventory: raise SystemExit('No application bundles found')
+          files = [p for p in out.rglob('*') if p.is_file()]
+          if not any(p.suffix.lower() in {'.png','.csi','.svg','.heic','.webp','.pdf'} for p in files):
+              raise SystemExit('No icon assets exported')
+          (out/'inventory.json').write_text(json.dumps(inventory,ensure_ascii=False,indent=2))
+          lines = ['# iOS 27.2 系统图标提取索引', '', '设备：iPhone18,3；构建：24B119。', '', '仅提取固件中可访问的应用资源。名称匹配可能遗漏未使用 Icon 命名的图层；解码状态见 inventory.json。', '', '| 应用 Bundle ID | 来源 | 资源目录数 | 独立文件数 |', '|---|---|---:|---:|']
+          for row in inventory:
+              lines.append('| {} | {} | {} | {} |'.format(row['bundle_id'],row['source'],len(row['catalogs']),row['loose_files']))
+          (out/'README.md').write_text('\n'.join(lines)+'\n')
+          with (out/'SHA256SUMS').open('w') as log:
+              for p in sorted(out.rglob('*')):
+                  if p.is_file() and p.name != 'SHA256SUMS':
+                      log.write(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+str(p.relative_to(out))+'\n')
+          if any(c['raw_status'] or c['render_status'] for r in inventory for c in r['catalogs']):
+              raise SystemExit('Some catalog exports failed; inspect artifact before publishing')
+          PY
+      - name: Upload extraction artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-27.2-24B119-icons
+          path: assets/ios-27.2/24B119-system-icons
+          if-no-files-found: warn
+      - name: Commit validated extraction
+        if: success() && inputs.publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add assets/ios-27.2/24B119-system-icons
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Extract iOS 27.2 (24B119) system icon resources'
+          git push origin HEAD:main
